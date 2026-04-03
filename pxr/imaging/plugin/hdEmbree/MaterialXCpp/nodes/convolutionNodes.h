@@ -8,8 +8,10 @@
 #define MXCPP_NODES_CONVOLUTION_NODES_H
 
 namespace mxcpp {
+
 class NodeRegistry;
 void RegisterConvolutionNodes(NodeRegistry& reg);
+
 }  // namespace mxcpp
 
 #endif
