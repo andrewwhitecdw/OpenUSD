@@ -653,14 +653,18 @@ _DistantConeSolidAngle(float thetaMax)
 }
 
 float
-_DistantNormalizeSizeFactor(float thetaMax)
+_DistantNormalizeSizeFactor(float thetaMax, bool positivePhotometricIlluminance)
 {
     if (thetaMax <= 0.0f) {
         return 1.0f;
     }
 
-    const float sinTheta = std::sin(GfClamp(thetaMax, 0.0f, _pi<float>));
+    const float clampedTheta = GfClamp(thetaMax, 0.0f, _pi<float>);
+    const float sinTheta = std::sin(clampedTheta);
     const float sinTheta2 = sinTheta * sinTheta;
+    if (positivePhotometricIlluminance && std::cos(clampedTheta) < 0.0f) {
+        return _pi<float>;
+    }
     if (thetaMax <= 0.5f * _pi<float>) {
         return sinTheta2 * _pi<float>;
     }
@@ -674,8 +678,9 @@ _EvalDistantLightRadiance(
 {
     GfVec3f Li = _EvalLightBasic(light);
     if (light.normalize) {
-        const float sizeFactor =
-            _DistantNormalizeSizeFactor(_DistantHalfAngleRadians(distant));
+        const float sizeFactor = _DistantNormalizeSizeFactor(
+            _DistantHalfAngleRadians(distant),
+            light.positivePhotometricIlluminance);
         if (sizeFactor > 0.0f) {
             Li /= sizeFactor;
         }
@@ -813,6 +818,8 @@ _EvalLightBasic(HdEmbree_LightData const& light)
         Le = GfCompMult(Le,
             _BlackbodyTemperatureAsRgb(light.colorTemperature));
     }
+
+    Le *= light.physicalScale;
     return Le;
 }
 

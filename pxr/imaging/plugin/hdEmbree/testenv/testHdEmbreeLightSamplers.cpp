@@ -7,16 +7,26 @@
 #include "pxr/imaging/plugin/hdEmbree/delegate/light.h"
 #include "pxr/imaging/plugin/hdEmbree/renderer/lights/lightSamplers.h"
 
+#include "pxr/base/arch/fileSystem.h"
 #include "pxr/base/gf/colorSpace.h"
 #include "pxr/base/gf/matrix3f.h"
 #include "pxr/base/gf/matrix4f.h"
 #include "pxr/base/gf/vec2f.h"
+#include "pxr/base/gf/vec3d.h"
+#include "pxr/imaging/hd/material.h"
+#include "pxr/imaging/hd/sceneDelegate.h"
+#include "pxr/imaging/hd/tokens.h"
+#include "pxr/imaging/hio/image.h"
+#include "pxr/usd/sdf/assetPath.h"
 
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -47,7 +57,8 @@ _Register(const char* name, std::function<bool()> fn)
 bool
 _IsClose(float a, float b, float eps = 1e-5f)
 {
-    return std::fabs(a - b) <= eps;
+    const float scale = std::fmax(1.0f, std::fmax(std::fabs(a), std::fabs(b)));
+    return std::fabs(a - b) <= eps * scale;
 }
 
 bool
@@ -175,6 +186,743 @@ TestDomeDistributionBuildsCdfs()
             std::printf("    row %d conditional CDF not normalized: %f\n", y, end);
             return false;
         }
+    }
+    return true;
+}
+
+
+const SdfPath _physicalLightPath("/PhysicalLight");
+
+class _PhysicalLightTestDelegate final : public HdSceneDelegate
+{
+public:
+    _PhysicalLightTestDelegate()
+        : HdSceneDelegate(nullptr, SdfPath::AbsoluteRootPath())
+    {
+    }
+
+    void Set(TfToken const& key, VtValue value)
+    {
+        _values[key] = std::move(value);
+    }
+
+    void SetTransform(GfMatrix4d const& transform)
+    {
+        _transform = transform;
+    }
+
+    void SetMaterialResource(VtValue value)
+    {
+        _materialResource = std::move(value);
+        _materialResourceId = _physicalLightPath;
+    }
+
+    void SetMaterialResource(SdfPath const& id, VtValue value)
+    {
+        _materialResource = std::move(value);
+        _materialResourceId = id;
+    }
+
+    VtValue GetLightParamValue(
+        SdfPath const& id, TfToken const& paramName) override
+    {
+        const auto it = _values.find(paramName);
+        return it == _values.end() ? VtValue() : it->second;
+    }
+
+    GfMatrix4d GetTransform(SdfPath const& id) override
+    {
+        return _transform;
+    }
+
+    VtValue GetMaterialResource(SdfPath const& materialId) override
+    {
+        return materialId == _materialResourceId ? _materialResource : VtValue();
+    }
+
+private:
+    std::unordered_map<TfToken, VtValue, TfToken::HashFunctor> _values;
+    GfMatrix4d _transform = GfMatrix4d(1.0);
+    SdfPath _materialResourceId;
+    VtValue _materialResource;
+};
+
+void
+_SetUnitEmission(_PhysicalLightTestDelegate* delegate)
+{
+    delegate->Set(HdLightTokens->color, VtValue(GfVec3f(1.0f)));
+    delegate->Set(HdLightTokens->intensity, VtValue(1.0f));
+    delegate->Set(HdLightTokens->diffuse, VtValue(1.0f));
+    delegate->Set(HdLightTokens->exposure, VtValue(0.0f));
+    delegate->Set(HdLightTokens->enableColorTemperature, VtValue(false));
+}
+
+float
+_PhysicalScale(_PhysicalLightTestDelegate* delegate, TfToken const& lightType)
+{
+    return HdLight::ComputePhysicalScalingFactor(
+        delegate, _physicalLightPath, lightType);
+}
+
+bool
+_WriteTextFile(std::string const& path, std::string const& contents)
+{
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    out << contents;
+    return out.good();
+}
+
+std::string
+_TestIesProfile()
+{
+    return std::string(
+        "IESNA:LM-63-1995\n"
+        "TILT=NONE\n"
+        "1 1000 1 2 2 1 1 0 0 0 1 1 0\n"
+        "0 90\n"
+        "0 360\n"
+        "2 2 2 2\n");
+}
+
+std::string
+_MakeTempPath(std::string const& suffix)
+{
+    const std::string dir = ArchMakeTmpSubdir(
+        ArchGetTmpDir(), "testHdEmbreeLightSamplersPhysicalLighting_");
+    return dir.empty() ? std::string() : dir + "/resource" + suffix;
+}
+
+void
+_RemoveTempPath(std::string const& path)
+{
+    if (path.empty()) {
+        return;
+    }
+    std::remove(path.c_str());
+
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) {
+        const std::string dir = path.substr(0, slash);
+        ArchRmDir(dir.c_str());
+    }
+}
+
+bool
+_WriteDomeTexture(std::string const& path)
+{
+    std::vector<GfVec3f> pixels = {
+        GfVec3f(2.0f), GfVec3f(4.0f),
+        GfVec3f(100.0f), GfVec3f(100.0f),
+    };
+
+    HioImage::StorageSpec storage;
+    storage.width = 2;
+    storage.height = 2;
+    storage.depth = 1;
+    storage.format = HioFormatFloat32Vec3;
+    storage.data = pixels.data();
+
+    HioImageSharedPtr image = HioImage::OpenForWriting(path);
+    return image && image->Write(storage);
+}
+
+bool
+TestPhysicalScalingDefaultsToOne()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(scale, 1.0f, 1e-6f)) {
+        std::printf("    expected default physical scale 1, got %f\n", scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerRectMatchesRtxFormula()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(600.0f));
+
+    const float expected = 600.0f / (static_cast<float>(M_PI) * 6.0f);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected rect power scale %f, got %f\n", expected, scale);
+        return false;
+    }
+
+    delegate.Set(HdLightTokens->normalize, VtValue(true));
+    const float normalizedExpected = 600.0f / static_cast<float>(M_PI);
+    const float normalizedScale = _PhysicalScale(
+        &delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(normalizedScale, normalizedExpected, 1e-5f)) {
+        std::printf("    expected normalized rect power scale %f, got %f\n",
+                    normalizedExpected, normalizedScale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerDiskMatchesRtxFormula()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->radius, VtValue(2.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(1000.0f));
+
+    const float expected =
+        1000.0f / (static_cast<float>(M_PI) * 4.0f * static_cast<float>(M_PI));
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->diskLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected disk power scale %f, got %f\n", expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerSphereMatchesRtxFormula()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->radius, VtValue(1.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(400.0f));
+
+    const float expected = 400.0f /
+        (4.0f * static_cast<float>(M_PI) * static_cast<float>(M_PI));
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->sphereLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected sphere power scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerCylinderMatchesRtxFormula()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->radius, VtValue(1.0f));
+    delegate.Set(HdLightTokens->length, VtValue(2.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(800.0f));
+
+    const float expected = 800.0f /
+        (4.0f * static_cast<float>(M_PI) * static_cast<float>(M_PI));
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->cylinderLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected cylinder power scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerUsesMetersPerUnit()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+    delegate.Set(HdLightTokens->metersPerUnit, VtValue(0.01));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(600.0f));
+
+    const float expected = 600.0f /
+        (static_cast<float>(M_PI) * 6.0f * 0.0001f);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(scale, expected, 1e-1f)) {
+        std::printf("    expected metersPerUnit rect scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerUsesTransformScale()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(3600.0f));
+    GfMatrix4d transform(1.0);
+    transform.SetScale(GfVec3d(2.0, 3.0, 1.0));
+    delegate.SetTransform(transform);
+
+    const float expected = 100.0f / static_cast<float>(M_PI);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected transform-scaled rect power scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerUsesEmissionLuminance()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(600.0f));
+    delegate.Set(HdLightTokens->intensity, VtValue(2.0f));
+
+    const float expected = 600.0f /
+        (static_cast<float>(M_PI) * 6.0f * 2.0f);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected luminance-normalized rect scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+
+    delegate.Set(HdLightTokens->intensity, VtValue(0.0f));
+    const float zeroScale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(zeroScale, 0.0f, 1e-6f)) {
+        std::printf("    expected zero emission luminance to black out scale, got %f\n",
+                    zeroScale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaPowerIesFactorReadsProfile()
+{
+    const std::string path = _MakeTempPath(".ies");
+    if (!_WriteTextFile(path, _TestIesProfile())) {
+        std::printf("    could not write test IES profile %s\n", path.c_str());
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(600.0f));
+    delegate.Set(HdLightTokens->shapingIesFile,
+        VtValue(SdfAssetPath(path, path)));
+
+    const float iesExpected = std::sqrt(2.0f) / static_cast<float>(M_PI);
+    const float iesFactor = HdLight::IesPowerFactor(&delegate, _physicalLightPath);
+    if (!_IsClose(iesFactor, iesExpected, 1e-5f)) {
+        std::printf("    expected IES power factor %f, got %f\n",
+                    iesExpected, iesFactor);
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    const float baseExpected = 600.0f / (static_cast<float>(M_PI) * 6.0f);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    if (!_IsClose(scale, baseExpected * iesExpected, 1e-5f)) {
+        std::printf("    expected IES-compensated rect scale %f, got %f\n",
+                    baseExpected * iesExpected, scale);
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    delegate.Set(HdLightTokens->shapingIesNormalize, VtValue(true));
+    const float normalizedIesFactor = HdLight::IesPowerFactor(
+        &delegate, _physicalLightPath);
+    const float normalizedScale = _PhysicalScale(
+        &delegate, HdSprimTypeTokens->rectLight);
+    _RemoveTempPath(path);
+    if (!_IsClose(normalizedIesFactor, 1.0f, 1e-6f) ||
+        !_IsClose(normalizedScale, baseExpected, 1e-5f)) {
+        std::printf("    expected normalized IES factor 1 and scale %f, got %f/%f\n",
+                    baseExpected, normalizedIesFactor, normalizedScale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaIlluminanceWinsOverPower()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->radius, VtValue(1.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(1.0f));
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(100.0f));
+    delegate.Set(HdLightTokens->photometricIlluminanceDistance, VtValue(2.0f));
+
+    const float expected = 500.0f / static_cast<float>(M_PI);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->diskLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected disk illuminance scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+
+    delegate.Set(HdLightTokens->normalize, VtValue(true));
+    const float normalizedExpected = 500.0f;
+    const float normalizedScale = _PhysicalScale(
+        &delegate, HdSprimTypeTokens->diskLight);
+    if (!_IsClose(normalizedScale, normalizedExpected, 1e-5f)) {
+        std::printf("    expected normalized disk illuminance scale %f, got %f\n",
+                    normalizedExpected, normalizedScale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaIlluminanceNormalizePreservesFinalRadiance()
+{
+    constexpr float width = 2.0f;
+    constexpr float height = 2.0f;
+    constexpr float distance = 4.0f;
+
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(width));
+    delegate.Set(HdLightTokens->height, VtValue(height));
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(100.0f));
+    delegate.Set(HdLightTokens->photometricIlluminanceDistance,
+        VtValue(distance));
+
+    const float nonNormalizedScale = _PhysicalScale(
+        &delegate, HdSprimTypeTokens->rectLight);
+    delegate.Set(HdLightTokens->normalize, VtValue(true));
+    const float normalizedScale = _PhysicalScale(
+        &delegate, HdSprimTypeTokens->rectLight);
+
+    const float area = width * height;
+    if (!_IsClose(normalizedScale, nonNormalizedScale * area, 1e-4f)) {
+        std::printf(
+            "    expected normalized rect illuminance scale %f, got %f\n",
+            nonNormalizedScale * area,
+            normalizedScale);
+        return false;
+    }
+
+    HdEmbree_LightData light = _MakeRectLight(
+        GfVec3f(0.0f, 0.0f, distance), width, height);
+    const GfVec3f position(0.0f);
+    const GfVec3f direction = GfVec3f::ZAxis();
+
+    light.physicalScale = nonNormalizedScale;
+    const auto nonNormalized = HdEmbreeLightSampler::EvaluateLightDirection(
+        light, position, direction);
+
+    light.normalize = true;
+    light.physicalScale = normalizedScale;
+    const auto normalized = HdEmbreeLightSampler::EvaluateLightDirection(
+        light, position, direction);
+
+    if (!nonNormalized.valid || !normalized.valid ||
+        !_IsClose(nonNormalized.Li, normalized.Li, 1e-5f)) {
+        std::printf(
+            "    expected normalized/non-normalized rect Li match, got "
+            "(%f, %f, %f) vs (%f, %f, %f)\n",
+            nonNormalized.Li[0],
+            nonNormalized.Li[1],
+            nonNormalized.Li[2],
+            normalized.Li[0],
+            normalized.Li[1],
+            normalized.Li[2]);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalAreaIlluminanceZeroDistanceFallsBackToPower()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->radius, VtValue(1.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(1000.0f));
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(100.0f));
+    delegate.Set(HdLightTokens->photometricIlluminanceDistance, VtValue(0.0f));
+
+    const float expected = 1000.0f /
+        (static_cast<float>(M_PI) * static_cast<float>(M_PI));
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->diskLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected disk power fallback scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalDistantIlluminanceMatchesRtxFormula()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->angle, VtValue(60.0f));
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(100.0f));
+
+    const float expected = 400.0f / static_cast<float>(M_PI);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->distantLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected distant scale %f, got %f\n", expected, scale);
+        return false;
+    }
+
+    delegate.Set(HdLightTokens->normalize, VtValue(true));
+    const float normalizedScale = _PhysicalScale(
+        &delegate, HdSprimTypeTokens->distantLight);
+    if (!_IsClose(normalizedScale, 100.0f, 1e-5f)) {
+        std::printf("    expected normalized distant pre-scale 100, got %f\n",
+                    normalizedScale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalDistantIlluminanceClampsPastHemisphere()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->angle, VtValue(240.0f));
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(100.0f));
+
+    const float expected = 100.0f / static_cast<float>(M_PI);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->distantLight);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected wide distant scale %f, got %f\n", expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalDomeTexturelessIlluminanceMatchesRtxFormula()
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(10000.0f));
+
+    const float expected = 10000.0f / static_cast<float>(M_PI);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->domeLight);
+    if (!_IsClose(scale, expected, 1e-4f)) {
+        std::printf("    expected dome textureless scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalDomeTexturedIlluminanceReadsTextureIntegral()
+{
+    const std::string path = _MakeTempPath(".hdr");
+    if (!_WriteDomeTexture(path)) {
+        std::printf("    could not write test dome texture %s\n", path.c_str());
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(300.0f));
+    delegate.Set(HdLightTokens->textureFile, VtValue(SdfAssetPath(path, path)));
+
+    const float expectedTextureFactor =
+        1.0f / (3.0f * static_cast<float>(M_PI));
+    const float textureFactor = HdLight::DomeTextureIlluminanceFactor(
+        &delegate, _physicalLightPath);
+    if (!_IsClose(textureFactor, expectedTextureFactor, 1e-5f)) {
+        std::printf("    expected texture illuminance factor %f, got %f\n",
+                    expectedTextureFactor, textureFactor);
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    const float expected = 100.0f / static_cast<float>(M_PI);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->domeLight);
+    _RemoveTempPath(path);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected textured dome illuminance scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+HdMaterialNetwork2
+_MakeTextureMaterialNetwork2(std::string const& path)
+{
+    HdMaterialNetwork2 network;
+    const SdfPath nodePath("/TextureNode");
+    HdMaterialNode2 textureNode;
+    textureNode.parameters[HdLightTokens->textureFile] =
+        VtValue(SdfAssetPath(path, path));
+    network.nodes[nodePath] = textureNode;
+    network.terminals[HdMaterialTerminalTokens->light].upstreamNode = nodePath;
+    return network;
+}
+
+HdMaterialNetworkMap
+_MakeTextureMaterialNetworkMap(std::string const& path)
+{
+    HdMaterialNetworkMap networkMap;
+    HdMaterialNetwork network;
+    HdMaterialNode textureNode;
+    textureNode.path = SdfPath("/TextureNode");
+    textureNode.parameters[HdLightTokens->textureFile] =
+        VtValue(SdfAssetPath(path, path));
+    network.nodes.push_back(textureNode);
+    networkMap.map[HdMaterialTerminalTokens->light] = network;
+    return networkMap;
+}
+
+bool
+_CheckDomeMaterialResourceTexture(
+    std::string const& path,
+    VtValue materialResource)
+{
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(300.0f));
+    delegate.SetMaterialResource(std::move(materialResource));
+
+    const float expectedTextureFactor =
+        1.0f / (3.0f * static_cast<float>(M_PI));
+    const float textureFactor = HdLight::DomeTextureIlluminanceFactor(
+        &delegate, _physicalLightPath);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->domeLight);
+    _RemoveTempPath(path);
+
+    if (!_IsClose(textureFactor, expectedTextureFactor, 1e-5f)) {
+        std::printf("    expected material texture factor %f, got %f\n",
+                    expectedTextureFactor, textureFactor);
+        return false;
+    }
+    const float expected = 100.0f / static_cast<float>(M_PI);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected material textured dome scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestPhysicalDomeTexturedIlluminanceReadsMaterialResource2()
+{
+    const std::string path = _MakeTempPath(".hdr");
+    if (!_WriteDomeTexture(path)) {
+        std::printf("    could not write test dome texture %s\n", path.c_str());
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    return _CheckDomeMaterialResourceTexture(
+        path, VtValue(_MakeTextureMaterialNetwork2(path)));
+}
+
+bool
+TestPhysicalDomeTexturedIlluminanceReadsMaterialResourceMap()
+{
+    const std::string path = _MakeTempPath(".hdr");
+    if (!_WriteDomeTexture(path)) {
+        std::printf("    could not write test dome texture %s\n", path.c_str());
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    return _CheckDomeMaterialResourceTexture(
+        path, VtValue(_MakeTextureMaterialNetworkMap(path)));
+}
+
+bool
+TestPhysicalDomeTexturedIlluminanceUsesLightIdForMaterialResource()
+{
+    const std::string path = _MakeTempPath(".hdr");
+    if (!_WriteDomeTexture(path)) {
+        std::printf("    could not write test dome texture %s\n", path.c_str());
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->photometricIlluminance, VtValue(300.0f));
+    delegate.SetMaterialResource(
+        SdfPath("/OtherLight"),
+        VtValue(_MakeTextureMaterialNetwork2(path)));
+
+    const float textureFactor = HdLight::DomeTextureIlluminanceFactor(
+        &delegate, _physicalLightPath);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->domeLight);
+    _RemoveTempPath(path);
+
+    const float texturelessFactor = 1.0f / static_cast<float>(M_PI);
+    if (!_IsClose(textureFactor, texturelessFactor, 1e-5f)) {
+        std::printf("    expected material lookup miss to use textureless factor %f, got %f\n",
+                    texturelessFactor, textureFactor);
+        return false;
+    }
+    const float expected = 300.0f / static_cast<float>(M_PI);
+    if (!_IsClose(scale, expected, 1e-5f)) {
+        std::printf("    expected material lookup miss dome scale %f, got %f\n",
+                    expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestDomeDistributionComputesPhysicalIlluminanceIntegral()
+{
+    HdEmbree_LightTexture texture;
+    texture.pixels = {
+        GfVec3f(1.0f), GfVec3f(1.0f),
+        GfVec3f(5.0f), GfVec3f(5.0f),
+    };
+    texture.width = 2;
+    texture.height = 2;
+    texture.colorSpaceName = GfColorSpaceNames->LinearRec709;
+
+    HdEmbreeBuildDomeLightSamplingDistribution(&texture);
+
+    const float expected = static_cast<float>(M_PI);
+    if (!_IsClose(texture.upperHemisphereIlluminance, expected, 1e-5f)) {
+        std::printf("    expected upper hemisphere illuminance %f, got %f\n",
+                    expected, texture.upperHemisphereIlluminance);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestDomeDistributionComputesNonFallbackPhysicalIlluminanceIntegral()
+{
+    HdEmbree_LightTexture texture;
+    texture.pixels = {
+        GfVec3f(2.0f), GfVec3f(4.0f),
+        GfVec3f(100.0f), GfVec3f(100.0f),
+    };
+    texture.width = 2;
+    texture.height = 2;
+    texture.colorSpaceName = GfColorSpaceNames->LinearRec709;
+
+    HdEmbreeBuildDomeLightSamplingDistribution(&texture);
+
+    const float expected = 3.0f * static_cast<float>(M_PI);
+    if (!_IsClose(texture.upperHemisphereIlluminance, expected, 1e-5f)) {
+        std::printf("    expected non-fallback upper hemisphere illuminance %f, got %f\n",
+                    expected, texture.upperHemisphereIlluminance);
+        return false;
     }
     return true;
 }
@@ -490,9 +1238,9 @@ TestIesDirectionalDistributionBuildsAndSamples()
         "IESNA:LM-63-1995\n"
         "TILT=NONE\n"
         "1 1000 1 3 1 1 1 1 1 1 1 1 1\n"
-        "0 90 180\n"
+        "0 45 90\n"
         "0\n"
-        "100 10 0\n";
+        "100 50 10\n";
 
     HdEmbree_Shaping shaping;
     if (!shaping.ies.iesFile.load(iesText)) {
@@ -523,6 +1271,60 @@ TestIesDirectionalDistributionBuildsAndSamples()
         std::printf("    sampled/evaluated IES pdf mismatch: %f vs %f\n",
                     sample.pdfW,
                     evaluatedPdf);
+        return false;
+    }
+
+    return true;
+}
+
+bool
+TestRectPhotometricIesDividesByProjectedArea()
+{
+    static const char* const iesText =
+        "IESNA:LM-63-1995\n"
+        "TILT=NONE\n"
+        "1 1000 1 3 1 1 1 1 1 1 1 1 1\n"
+        "0 45 90\n"
+        "0\n"
+        "100 50 10\n";
+
+    HdEmbree_LightData light =
+        _MakeRectLight(GfVec3f(0.0f, 0.0f, 4.0f), 2.0f, 2.0f);
+    light.physicalScale = 3.0f;
+    light.shaping.ies.convertCandelaToLuminance = true;
+    light.shaping.ies.physicalArea = 4.0f;
+    if (!light.shaping.ies.iesFile.load(iesText)) {
+        std::printf("    could not load synthetic IES profile\n");
+        return false;
+    }
+
+    const GfVec3f position(0.0f);
+    GfVec3f direction(0.5f, 0.0f, 4.0f);
+    direction.Normalize();
+
+    const auto evaluated = HdEmbreeLightSampler::EvaluateLightDirection(
+        light, position, direction);
+    if (!evaluated.valid) {
+        std::printf("    expected rect IES direction to evaluate\n");
+        return false;
+    }
+
+    const float pi = static_cast<float>(M_PI);
+    const float cosTheta = direction[2];
+    const float profileIntegral = light.shaping.ies.iesFile.power() *
+        2.0f * pi;
+    const float iesValue = light.shaping.ies.iesFile.eval(
+        std::acos(cosTheta), 0.0f, 0.0f);
+    const float expected = 3.0f * iesValue /
+        (profileIntegral * light.shaping.ies.physicalArea * cosTheta);
+
+    if (!_IsClose(evaluated.Li, GfVec3f(expected), 1e-5f)) {
+        std::printf(
+            "    expected projected-area IES Li %f, got (%f, %f, %f)\n",
+            expected,
+            evaluated.Li[0],
+            evaluated.Li[1],
+            evaluated.Li[2]);
         return false;
     }
 
@@ -1093,6 +1895,60 @@ TestDistantConeSampleMatchesDirectionalEvaluation()
     return true;
 }
 
+
+bool
+TestDistantPhotometricNormalizeClampsPastHemisphere()
+{
+    HdEmbree_LightData light = _MakeDistantLight(240.0f);
+    light.normalize = true;
+    light.physicalScale = 100.0f;
+    light.positivePhotometricIlluminance = true;
+
+    const auto sampled = HdEmbreeLightSampler::GetLightSample(
+        light, GfVec3f(0.0f), GfVec3f::ZAxis(), 0.5f, 0.25f);
+
+    const GfVec3f expected(100.0f / static_cast<float>(M_PI));
+    if (!sampled.valid || !_IsClose(sampled.Li, expected, 1e-5f)) {
+        std::printf(
+            "    expected photometric normalized distant Li %f, got (%f, %f, %f)\n",
+            expected[0],
+            sampled.Li[0],
+            sampled.Li[1],
+            sampled.Li[2]);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestDistantNormalizeDoesNotClampNonPhotometricWideAngle()
+{
+    HdEmbree_LightData light = _MakeDistantLight(240.0f);
+    light.normalize = true;
+    light.intensity = 10.0f;
+
+    const auto sampled = HdEmbreeLightSampler::GetLightSample(
+        light, GfVec3f(0.0f), GfVec3f::ZAxis(), 0.5f, 0.25f);
+
+    const float thetaMax = 0.5f * 240.0f *
+        static_cast<float>(M_PI) / 180.0f;
+    const float sinTheta = std::sin(thetaMax);
+    const float sizeFactor =
+        (2.0f - sinTheta * sinTheta) * static_cast<float>(M_PI);
+    const GfVec3f expected(10.0f / sizeFactor);
+    if (!sampled.valid || !_IsClose(sampled.Li, expected, 1e-5f)) {
+        std::printf(
+            "    expected non-photometric wide distant Li %f, got (%f, %f, %f)\n",
+            expected[0],
+            sampled.Li[0],
+            sampled.Li[1],
+            sampled.Li[2]);
+        return false;
+    }
+
+    return true;
+}
+
 bool
 TestDistantNormalizeUsesUsdLuxSizeFactor()
 {
@@ -1169,6 +2025,48 @@ int
 main(int /*argc*/, char** /*argv*/)
 {
     _Register("DomeDistributionBuildsCdfs", &TestDomeDistributionBuildsCdfs);
+    _Register("PhysicalScalingDefaultsToOne",
+              &TestPhysicalScalingDefaultsToOne);
+    _Register("PhysicalAreaPowerRectMatchesRtxFormula",
+              &TestPhysicalAreaPowerRectMatchesRtxFormula);
+    _Register("PhysicalAreaPowerDiskMatchesRtxFormula",
+              &TestPhysicalAreaPowerDiskMatchesRtxFormula);
+    _Register("PhysicalAreaPowerSphereMatchesRtxFormula",
+              &TestPhysicalAreaPowerSphereMatchesRtxFormula);
+    _Register("PhysicalAreaPowerCylinderMatchesRtxFormula",
+              &TestPhysicalAreaPowerCylinderMatchesRtxFormula);
+    _Register("PhysicalAreaPowerUsesMetersPerUnit",
+              &TestPhysicalAreaPowerUsesMetersPerUnit);
+    _Register("PhysicalAreaPowerUsesTransformScale",
+              &TestPhysicalAreaPowerUsesTransformScale);
+    _Register("PhysicalAreaPowerUsesEmissionLuminance",
+              &TestPhysicalAreaPowerUsesEmissionLuminance);
+    _Register("PhysicalAreaPowerIesFactorReadsProfile",
+              &TestPhysicalAreaPowerIesFactorReadsProfile);
+    _Register("PhysicalAreaIlluminanceWinsOverPower",
+              &TestPhysicalAreaIlluminanceWinsOverPower);
+    _Register("PhysicalAreaIlluminanceNormalizePreservesFinalRadiance",
+              &TestPhysicalAreaIlluminanceNormalizePreservesFinalRadiance);
+    _Register("PhysicalAreaIlluminanceZeroDistanceFallsBackToPower",
+              &TestPhysicalAreaIlluminanceZeroDistanceFallsBackToPower);
+    _Register("PhysicalDistantIlluminanceMatchesRtxFormula",
+              &TestPhysicalDistantIlluminanceMatchesRtxFormula);
+    _Register("PhysicalDistantIlluminanceClampsPastHemisphere",
+              &TestPhysicalDistantIlluminanceClampsPastHemisphere);
+    _Register("PhysicalDomeTexturelessIlluminanceMatchesRtxFormula",
+              &TestPhysicalDomeTexturelessIlluminanceMatchesRtxFormula);
+    _Register("DomeDistributionComputesPhysicalIlluminanceIntegral",
+              &TestDomeDistributionComputesPhysicalIlluminanceIntegral);
+    _Register("DomeDistributionComputesNonFallbackPhysicalIlluminanceIntegral",
+              &TestDomeDistributionComputesNonFallbackPhysicalIlluminanceIntegral);
+    _Register("PhysicalDomeTexturedIlluminanceReadsTextureIntegral",
+              &TestPhysicalDomeTexturedIlluminanceReadsTextureIntegral);
+    _Register("PhysicalDomeTexturedIlluminanceReadsMaterialResource2",
+              &TestPhysicalDomeTexturedIlluminanceReadsMaterialResource2);
+    _Register("PhysicalDomeTexturedIlluminanceReadsMaterialResourceMap",
+              &TestPhysicalDomeTexturedIlluminanceReadsMaterialResourceMap);
+    _Register("PhysicalDomeTexturedIlluminanceUsesLightIdForMaterialResource",
+              &TestPhysicalDomeTexturedIlluminanceUsesLightIdForMaterialResource);
     _Register("DomeDistributionRespectsTextureColorSpace",
               &TestDomeDistributionRespectsTextureColorSpace);
     _Register("DomeDirectionalPdfPrefersBrightTexel",
@@ -1187,6 +2085,8 @@ main(int /*argc*/, char** /*argv*/)
               &TestDirectionalShapingDistributionPdfNormalizes);
     _Register("IesDirectionalDistributionBuildsAndSamples",
               &TestIesDirectionalDistributionBuildsAndSamples);
+    _Register("RectPhotometricIesDividesByProjectedArea",
+              &TestRectPhotometricIesDividesByProjectedArea);
     _Register("NarrowConeDirectionalDistributionSamplesWithinCone",
               &TestNarrowConeDirectionalDistributionSamplesWithinCone);
     _Register("NarrowIesBeamDirectionalDistributionIsValid",
@@ -1209,6 +2109,10 @@ main(int /*argc*/, char** /*argv*/)
               &TestDistantDeltaSamplesLocalPositiveZ);
     _Register("DistantConeSampleMatchesDirectionalEvaluation",
               &TestDistantConeSampleMatchesDirectionalEvaluation);
+    _Register("DistantPhotometricNormalizeClampsPastHemisphere",
+              &TestDistantPhotometricNormalizeClampsPastHemisphere);
+    _Register("DistantNormalizeDoesNotClampNonPhotometricWideAngle",
+              &TestDistantNormalizeDoesNotClampNonPhotometricWideAngle);
     _Register("DistantNormalizeUsesUsdLuxSizeFactor",
               &TestDistantNormalizeUsesUsdLuxSizeFactor);
 

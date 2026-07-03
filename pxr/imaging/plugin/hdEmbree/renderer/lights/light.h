@@ -72,6 +72,7 @@ struct HdEmbree_LightTexture
     std::vector<float> conditionalCdf;
     std::vector<float> marginalCdf;
     float weightSum = 0.0f;
+    float upperHemisphereIlluminance = 0.0f;
 };
 
 /// Builds the sampling distribution for a lat-long dome texture.
@@ -85,6 +86,14 @@ struct HdEmbree_IES
     PxrIESFile iesFile;
     bool normalize = false;
     float angleScale = 0.0f;
+
+    // Photometric power targets use IES profiles as luminous-intensity
+    // distributions, not just dimensionless shaping masks.  When this is set,
+    // HdEmbreeEvaluateDirectionalShaping converts sampled candela to emitted
+    // luminance by dividing by the projected emitter area.
+    bool convertCandelaToLuminance = false;
+    float physicalArea = 1.0f;
+    float sceneUnitArea = 1.0f;
 };
 
 struct HdEmbree_DirectionalShapingDistribution
@@ -173,6 +182,9 @@ struct HdEmbree_LightData
     float colorTemperature = 6500.0f;
     bool enableColorTemperature = false;
     HdEmbree_LightVariant lightVariant;
+    TfToken lightType;
+    float physicalScale = 1.0f;
+    bool positivePhotometricIlluminance = false;
     bool normalize = false;
     bool visible = true;
     bool visibleInPrimaryRay = false;

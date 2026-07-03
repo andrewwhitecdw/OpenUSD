@@ -175,6 +175,7 @@ pxr_build_test(testHdEmbreeLightSamplers
     LIBRARIES
         gf
         hdEmbree
+        hio
         tf
     CPPFILES
         testenv/testHdEmbreeLightSamplers.cpp

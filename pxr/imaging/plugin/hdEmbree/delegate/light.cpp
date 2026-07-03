@@ -95,6 +95,33 @@ _IesKnotToEvalTheta(float angle, float angleScale)
     return angle;
 }
 
+float
+_IesProfileSolidAngle(PxrIESFile const& iesFile)
+{
+    const std::vector<float>& vAngles = iesFile.verticalAngles();
+    if (vAngles.empty()) {
+        return 2.0f * _pi;
+    }
+
+    const auto [vAngleMin, vAngleMax] = std::minmax_element(
+        vAngles.cbegin(), vAngles.cend());
+    constexpr float hemisphereFudgeFactor = 0.1f;
+    const bool isSphere = (*vAngleMax - *vAngleMin) >
+        (_pi / 2.0f + hemisphereFudgeFactor);
+    return _pi * (isSphere ? 4.0f : 2.0f);
+}
+
+float
+_IesIntegratedPower(PxrIESFile const& iesFile)
+{
+    // PxrIESFile::power() follows the UsdLux IES normalization convention: it
+    // stores average intensity, i.e. integrated candela divided by the covered
+    // sphere/hemisphere solid angle.  Photometric power targets need the raw
+    // integrated profile power because total emitted flux comes from
+    // photometric:power instead.
+    return iesFile.power() * _IesProfileSolidAngle(iesFile);
+}
+
 std::string
 _NormalizeColorSpaceName(const std::string& name)
 {
@@ -229,6 +256,7 @@ _ClearSamplingDistribution(HdEmbree_LightTexture* texture)
     texture->conditionalCdf.clear();
     texture->marginalCdf.clear();
     texture->weightSum = 0.0f;
+    texture->upperHemisphereIlluminance = 0.0f;
 }
 
 HdEmbree_LightTexture
@@ -488,6 +516,9 @@ _GetTexturePathFromValue(const VtValue& value)
     if (value.IsHolding<SdfAssetPath>()) {
         return _ResolveAssetPath(value.UncheckedGet<SdfAssetPath>());
     }
+    if (value.IsHolding<std::string>()) {
+        return value.UncheckedGet<std::string>();
+    }
     return std::string();
 }
 
@@ -564,6 +595,130 @@ _SyncLightTexture(const SdfPath& id, HdEmbree_LightData& light,
     light.texture = _LoadLightTexture(path);
 }
 
+float
+_GetMetersPerUnit(HdSceneDelegate* sceneDelegate, SdfPath const& id)
+{
+    const VtValue value = sceneDelegate->GetLightParamValue(
+        id, HdLightTokens->metersPerUnit);
+    double metersPerUnit = 1.0;
+    if (value.IsHolding<double>()) {
+        metersPerUnit = value.UncheckedGet<double>();
+    } else if (value.IsHolding<float>()) {
+        metersPerUnit = value.UncheckedGet<float>();
+    }
+    return metersPerUnit > 0.0 && std::isfinite(metersPerUnit)
+        ? static_cast<float>(metersPerUnit)
+        : 1.0f;
+}
+
+float
+_GetPositivePhotometricPower(HdSceneDelegate* sceneDelegate, SdfPath const& id)
+{
+    const VtValue value = sceneDelegate->GetLightParamValue(
+        id, HdLightTokens->photometricPower);
+    float power = 0.0f;
+    if (value.IsHolding<float>()) {
+        power = value.UncheckedGet<float>();
+    } else if (value.IsHolding<double>()) {
+        power = static_cast<float>(value.UncheckedGet<double>());
+    }
+    return power > 0.0f && std::isfinite(power) ? power : 0.0f;
+}
+
+float
+_RectSceneUnitArea(HdEmbree_LightData const& light, HdEmbree_Rect const& rect)
+{
+    const GfVec3f u = light.xformLightToWorld.TransformDir(
+        GfVec3f(rect.width, 0.0f, 0.0f));
+    const GfVec3f v = light.xformLightToWorld.TransformDir(
+        GfVec3f(0.0f, rect.height, 0.0f));
+    return GfCross(u, v).GetLength();
+}
+
+float
+_DiskSceneUnitArea(HdEmbree_LightData const& light, HdEmbree_Disk const& disk)
+{
+    const float radius = std::max(0.0f, disk.radius);
+    const float a = light.xformLightToWorld.TransformDir(
+        GfVec3f(radius, 0.0f, 0.0f)).GetLength();
+    const float b = light.xformLightToWorld.TransformDir(
+        GfVec3f(0.0f, radius, 0.0f)).GetLength();
+    return _pi * a * b;
+}
+
+float
+_IesProjectedAreaSceneUnits(HdEmbree_LightData const& light)
+{
+    return std::visit([&light](auto const& typedLight) -> float {
+        using T = std::decay_t<decltype(typedLight)>;
+        if constexpr (std::is_same_v<T, HdEmbree_Rect>) {
+            return _RectSceneUnitArea(light, typedLight);
+        } else if constexpr (std::is_same_v<T, HdEmbree_Disk>) {
+            return _DiskSceneUnitArea(light, typedLight);
+        } else {
+            return 0.0f;
+        }
+    }, light.lightVariant);
+}
+
+void
+_UpdatePhotometricIesProjection(
+    HdSceneDelegate* sceneDelegate,
+    SdfPath const& id,
+    HdEmbree_LightData* light)
+{
+    HdEmbree_IES& ies = light->shaping.ies;
+    ies.convertCandelaToLuminance = false;
+    ies.physicalArea = 1.0f;
+    ies.sceneUnitArea = 1.0f;
+
+    if (!ies.iesFile.valid() ||
+        _GetPositivePhotometricPower(sceneDelegate, id) <= 0.0f) {
+        return;
+    }
+
+    const float sceneUnitArea = _IesProjectedAreaSceneUnits(*light);
+    if (sceneUnitArea <= 0.0f || !std::isfinite(sceneUnitArea)) {
+        return;
+    }
+
+    const float metersPerUnit = _GetMetersPerUnit(sceneDelegate, id);
+    ies.convertCandelaToLuminance = true;
+    ies.sceneUnitArea = sceneUnitArea;
+    ies.physicalArea = sceneUnitArea * metersPerUnit * metersPerUnit;
+}
+
+bool
+_ApplyPhotometricIesPowerScale(
+    HdSceneDelegate* sceneDelegate,
+    SdfPath const& id,
+    HdEmbree_LightData* light)
+{
+    HdEmbree_IES const& ies = light->shaping.ies;
+    if (!ies.convertCandelaToLuminance) {
+        return false;
+    }
+
+    const float power = _GetPositivePhotometricPower(sceneDelegate, id);
+    if (power <= 0.0f) {
+        return false;
+    }
+
+    float scale = power * HdLight::EmissionLuminanceFactor(
+        sceneDelegate, id, light->lightType);
+
+    if (light->normalize) {
+        // _EvalAreaLight divides normalized area lights by their scene-unit
+        // area.  Photometric power already uses physical projected area in the
+        // IES evaluator, so compensate here to keep normalize from changing
+        // the power target.
+        scale *= ies.sceneUnitArea;
+    }
+
+    light->physicalScale = scale;
+    return true;
+}
+
 } // anonymous namespace
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -600,10 +755,29 @@ HdEmbreeEvaluateDirectionalShaping(
 
     HdEmbree_IES const& ies = shaping.ies;
     if (ies.iesFile.valid()) {
-        const float norm = ies.normalize ? ies.iesFile.power() : 1.0f;
-        const float iesWeight = (norm > 0.0f)
+        const float norm = ies.convertCandelaToLuminance
+            ? _IesIntegratedPower(ies.iesFile)
+            : (ies.normalize ? ies.iesFile.power() : 1.0f);
+        float iesWeight = (norm > 0.0f)
             ? ies.iesFile.eval(_Theta(wI), _Phi(wI), ies.angleScale) / norm
             : 0.0f;
+
+        if (ies.convertCandelaToLuminance) {
+            // IES files encode luminous intensity (candela).  For a finite
+            // photometric area light, emitted luminance is intensity divided
+            // by projected emitter area: cd / (m^2 * cos(theta)) = nits.
+            // RTX uses this path when photometric:power is active so the IES
+            // profile controls distribution shape while photometric:power
+            // controls total flux.  Without this, the profile is treated as a
+            // dimensionless UsdLux shaping multiplier and rect IES power
+            // targets are about 2x too bright near normal incidence.
+            const float cosTheta = std::max(0.0f, cosThetaOffZ);
+            const float projectedArea = ies.physicalArea * cosTheta;
+            iesWeight = projectedArea > 0.0f
+                ? (iesWeight / projectedArea)
+                : 0.0f;
+        }
+
         shapingWeight *= iesWeight;
     }
 
@@ -934,6 +1108,8 @@ HdEmbreeBuildDomeLightSamplingDistribution(HdEmbree_LightTexture* texture)
     texture->marginalCdf.resize(static_cast<size_t>(height + 1), 0.0f);
 
     float totalWeight = 0.0f;
+    float upperHemisphereIlluminance = 0.0f;
+    const float dPhi = 2.0f * _pi / static_cast<float>(width);
     texture->marginalCdf[0] = 0.0f;
 
     for (int y = 0; y < height; ++y) {
@@ -943,6 +1119,12 @@ HdEmbreeBuildDomeLightSamplingDistribution(HdEmbree_LightTexture* texture)
             _pi * ((static_cast<float>(y) + 1.0f) / static_cast<float>(height));
         const float rowMeasure = std::max(
             0.0f, std::cos(theta0) - std::cos(theta1));
+        const float thetaCos0 = std::min(theta0, 0.5f * _pi);
+        const float thetaCos1 = std::min(theta1, 0.5f * _pi);
+        const float rowCosineMeasure = thetaCos1 > thetaCos0
+            ? 0.5f * (std::sin(thetaCos1) * std::sin(thetaCos1) -
+                      std::sin(thetaCos0) * std::sin(thetaCos0)) * dPhi
+            : 0.0f;
 
         float rowWeight = 0.0f;
         float* const rowCdf = texture->conditionalCdf.data() +
@@ -957,6 +1139,7 @@ HdEmbreeBuildDomeLightSamplingDistribution(HdEmbree_LightTexture* texture)
             const float weight = luminance * rowMeasure;
             texture->texelWeights[idx] = weight;
             rowWeight += weight;
+            upperHemisphereIlluminance += luminance * rowCosineMeasure;
             rowCdf[x + 1] = rowWeight;
         }
 
@@ -994,10 +1177,12 @@ HdEmbreeBuildDomeLightSamplingDistribution(HdEmbree_LightTexture* texture)
     }
     texture->marginalCdf.back() = 1.0f;
     texture->weightSum = totalWeight;
+    texture->upperHemisphereIlluminance = upperHemisphereIlluminance;
 }
 
 HdEmbree_Light::HdEmbree_Light(SdfPath const& id, TfToken const& lightType)
     : HdLight(id) {
+    _lightData.lightType = lightType;
     if (id.IsEmpty()) {
         return;
     }
@@ -1154,6 +1339,17 @@ HdEmbree_Light::Sync(HdSceneDelegate *sceneDelegate,
         _lightData.enableColorTemperature = sceneDelegate->GetLightParamValue(
             id, HdLightTokens->enableColorTemperature).GetWithDefault(false);
 
+        _lightData.positivePhotometricIlluminance = false;
+        if (const auto value = sceneDelegate->GetLightParamValue(
+                id, HdLightTokens->photometricIlluminance);
+            value.IsHolding<float>()) {
+            _lightData.positivePhotometricIlluminance =
+                value.UncheckedGet<float>() > 0.0f;
+        } else if (value.IsHolding<double>()) {
+            _lightData.positivePhotometricIlluminance =
+                value.UncheckedGet<double>() > 0.0;
+        }
+
         // Get visibility
         _lightData.visible = sceneDelegate->GetVisible(id);
         _lightData.visibleInPrimaryRay = sceneDelegate->GetLightParamValue(
@@ -1169,19 +1365,23 @@ HdEmbree_Light::Sync(HdSceneDelegate *sceneDelegate,
                     sceneDelegate->GetLightParamValue(id, HdLightTokens->length)
                         .GetWithDefault(1.0f),
                 };
+                _lightData.lightType = HdSprimTypeTokens->cylinderLight;
             } else if constexpr (std::is_same_v<T, HdEmbree_Disk>) {
                 typedLight = HdEmbree_Disk{
                     sceneDelegate->GetLightParamValue(id, HdLightTokens->radius)
                         .GetWithDefault(0.5f),
                 };
+                _lightData.lightType = HdSprimTypeTokens->diskLight;
             } else if constexpr (std::is_same_v<T, HdEmbree_Distant>) {
                 typedLight = HdEmbree_Distant{
                     sceneDelegate->GetLightParamValue(id, HdLightTokens->angle)
                         .GetWithDefault(0.53f),
                 };
+                _lightData.lightType = HdSprimTypeTokens->distantLight;
             } else if constexpr (std::is_same_v<T, HdEmbree_Dome>) {
                 typedLight = HdEmbree_Dome{};
                 _SyncLightTexture(id, _lightData, sceneDelegate);
+                _lightData.lightType = HdSprimTypeTokens->domeLight;
             } else if constexpr (std::is_same_v<T, HdEmbree_Rect>) {
                 typedLight = HdEmbree_Rect{
                     sceneDelegate->GetLightParamValue(id, HdLightTokens->width)
@@ -1190,11 +1390,13 @@ HdEmbree_Light::Sync(HdSceneDelegate *sceneDelegate,
                         .Get<float>(),
                 };
                 _SyncLightTexture(id, _lightData, sceneDelegate);
+                _lightData.lightType = HdSprimTypeTokens->rectLight;
             } else if constexpr (std::is_same_v<T, HdEmbree_Sphere>) {
                 typedLight = HdEmbree_Sphere{
                     sceneDelegate->GetLightParamValue(id, HdLightTokens->radius)
                         .GetWithDefault(0.5f),
                 };
+                _lightData.lightType = HdSprimTypeTokens->sphereLight;
             } else if constexpr (std::is_same_v<T, HdEmbree_UnknownLight>) {
                 // Do nothing...
             } else {
@@ -1233,26 +1435,20 @@ HdEmbree_Light::Sync(HdSceneDelegate *sceneDelegate,
             _lightData.shaping.coneSoftness = value.UncheckedGet<float>();
         }
 
-        if (const auto value = sceneDelegate->GetLightParamValue(
-                id, HdLightTokens->shapingIesFile);
-            value.IsHolding<SdfAssetPath>()) {
-            SdfAssetPath iesAssetPath = value.UncheckedGet<SdfAssetPath>();
-            std::string iesPath = iesAssetPath.GetResolvedPath();
-            if (iesPath.empty()) {
-                iesPath = iesAssetPath.GetAssetPath();
-            }
+        _lightData.shaping.ies.iesFile.clear();
+        const VtValue iesFileValue = sceneDelegate->GetLightParamValue(
+            id, HdLightTokens->shapingIesFile);
+        const std::string iesPath = _GetTexturePathFromValue(iesFileValue);
+        if (!iesPath.empty()) {
+            std::ifstream in(iesPath);
+            if (!in.is_open()) {
+                TF_WARN("could not open ies file %s", iesPath.c_str());
+            } else {
+                std::stringstream buffer;
+                buffer << in.rdbuf();
 
-            if (!iesPath.empty()) {
-                std::ifstream in(iesPath);
-                if (!in.is_open()) {
-                    TF_WARN("could not open ies file %s", iesPath.c_str());
-                } else {
-                    std::stringstream buffer;
-                    buffer << in.rdbuf();
-
-                    if (!_lightData.shaping.ies.iesFile.load(buffer.str())) {
-                        TF_WARN("could not load ies file %s", iesPath.c_str());
-                    }
+                if (!_lightData.shaping.ies.iesFile.load(buffer.str())) {
+                    TF_WARN("could not load ies file %s", iesPath.c_str());
                 }
             }
         }
@@ -1269,6 +1465,7 @@ HdEmbree_Light::Sync(HdSceneDelegate *sceneDelegate,
             _lightData.shaping.ies.angleScale = value.UncheckedGet<float>();
         }
 
+        _UpdatePhotometricIesProjection(sceneDelegate, id, &_lightData);
         HdEmbreeBuildDirectionalShapingDistribution(&_lightData.shaping);
     }
 
@@ -1279,6 +1476,15 @@ HdEmbree_Light::Sync(HdSceneDelegate *sceneDelegate,
             id, HdTokens->lightLink).GetWithDefault(TfToken());
         _lightData.shadowLink = sceneDelegate->GetLightParamValue(
             id, HdTokens->shadowLink).GetWithDefault(TfToken());
+    }
+
+    if (bits & (HdLight::DirtyTransform |
+                HdLight::DirtyParams |
+                HdLight::DirtyResource)) {
+        _UpdatePhotometricIesProjection(sceneDelegate, id, &_lightData);
+        _lightData.physicalScale = HdLight::ComputePhysicalScalingFactor(
+            sceneDelegate, id, _lightData.lightType);
+        _ApplyPhotometricIesPowerScale(sceneDelegate, id, &_lightData);
     }
 
     HdEmbreeRenderer *renderer = embreeRenderParam->GetRenderer();
