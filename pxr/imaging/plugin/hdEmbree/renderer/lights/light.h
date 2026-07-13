@@ -75,6 +75,10 @@ struct HdEmbree_LightTexture
     float upperHemisphereIlluminance = 0.0f;
 };
 
+/// Converts light texture pixels into the renderer's linear Rec.709 space.
+void HdEmbreeConvertLightTextureToRenderingColorSpace(
+    HdEmbree_LightTexture* texture);
+
 /// Builds the sampling distribution for a lat-long dome texture.
 ///
 /// Texels are weighted by luminance times their lat-long solid-angle measure.

@@ -35,6 +35,7 @@ PXR_NAMESPACE_USING_DIRECTIVE
 
 constexpr float _pi = static_cast<float>(M_PI);
 
+const GfColorSpace _linearRec709ColorSpace(GfColorSpaceNames->LinearRec709);
 const GfColorSpace _xyzColorSpace(GfColorSpaceNames->LinearCIEXYZD65);
 const TfToken _colorSpaceMetadataKey("oiio:ColorSpace");
 const TfToken _alternateColorSpaceMetadataKey("ColorSpace");
@@ -289,6 +290,7 @@ _LoadLightTexture(std::string const& path)
         texture.width = width;
         texture.height = height;
         texture.colorSpaceName = _GetImageColorSpaceName(img);
+        HdEmbreeConvertLightTextureToRenderingColorSpace(&texture);
         HdEmbreeBuildDomeLightSamplingDistribution(&texture);
         return texture;
     }
@@ -706,6 +708,9 @@ _ApplyPhotometricIesPowerScale(
 
     float scale = power * HdLight::EmissionLuminanceFactor(
         sceneDelegate, id, light->lightType);
+    if (light->lightType == HdSprimTypeTokens->rectLight) {
+        scale *= HdLight::RectTextureLuminanceFactor(sceneDelegate, id);
+    }
 
     if (light->normalize) {
         // _EvalAreaLight divides normalized area lights by their scene-unit
@@ -1078,6 +1083,23 @@ HdEmbreeDirectionalShapingPdf(
         numPhi - 1);
     const int idx = v * numPhi + h;
     return distribution.cellPdfW[static_cast<size_t>(idx)];
+}
+
+void
+HdEmbreeConvertLightTextureToRenderingColorSpace(
+    HdEmbree_LightTexture* texture)
+{
+    if (!texture || texture->colorSpaceName.IsEmpty() ||
+        texture->colorSpaceName == GfColorSpaceNames->LinearRec709) {
+        return;
+    }
+
+    const GfColorSpace sourceColorSpace(texture->colorSpaceName);
+    for (GfVec3f& pixel : texture->pixels) {
+        pixel = _linearRec709ColorSpace.Convert(
+            sourceColorSpace, pixel).GetRGB();
+    }
+    texture->colorSpaceName = GfColorSpaceNames->LinearRec709;
 }
 
 void

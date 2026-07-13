@@ -500,6 +500,85 @@ TestPhysicalAreaPowerUsesEmissionLuminance()
 }
 
 bool
+TestPhysicalRectTextureUsesCombinedEmissionLuminance()
+{
+    const std::string path = _MakeTempPath(".exr");
+    std::vector<GfVec3f> pixels = {
+        GfVec3f(1.0f, 0.0f, 0.0f),
+        GfVec3f(0.0f, 1.0f, 0.0f),
+    };
+    HioImage::StorageSpec storage;
+    storage.width = 2;
+    storage.height = 1;
+    storage.depth = 1;
+    storage.format = HioFormatFloat32Vec3;
+    storage.data = pixels.data();
+    HioImageSharedPtr image = HioImage::OpenForWriting(path);
+    if (!image || !image->Write(storage)) {
+        std::printf("    could not write colored rect texture %s\n", path.c_str());
+        _RemoveTempPath(path);
+        return false;
+    }
+
+    _PhysicalLightTestDelegate delegate;
+    _SetUnitEmission(&delegate);
+    delegate.Set(HdLightTokens->width, VtValue(2.0f));
+    delegate.Set(HdLightTokens->height, VtValue(3.0f));
+    delegate.Set(HdLightTokens->photometricPower, VtValue(600.0f));
+    delegate.Set(HdLightTokens->color, VtValue(GfVec3f(1.0f, 0.25f, 0.0f)));
+    delegate.Set(HdLightTokens->textureFile,
+        VtValue(SdfAssetPath(path, path)));
+
+    const GfVec3f meanTextureColor(0.5f, 0.5f, 0.0f);
+    const GfVec3f emission(1.0f, 0.25f, 0.0f);
+    const GfVec3f texturedEmission = GfCompMult(emission, meanTextureColor);
+    const float texturedLuminance =
+        0.2126f * texturedEmission[0] +
+        0.7152f * texturedEmission[1] +
+        0.0722f * texturedEmission[2];
+    const float expected = 600.0f /
+        (static_cast<float>(M_PI) * 6.0f * texturedLuminance);
+    const float scale = _PhysicalScale(&delegate, HdSprimTypeTokens->rectLight);
+    _RemoveTempPath(path);
+
+    if (!_IsClose(scale, expected, 1e-4f)) {
+        std::printf(
+            "    expected combined emission/texture scale %f, got %f\n",
+            expected, scale);
+        return false;
+    }
+    return true;
+}
+
+bool
+TestLightTextureConvertsToRenderingColorSpace()
+{
+    HdEmbree_LightTexture texture;
+    texture.width = 1;
+    texture.height = 1;
+    texture.pixels = {GfVec3f(0.5f)};
+    texture.colorSpaceName = GfColorSpaceNames->G22Rec709;
+
+    HdEmbreeConvertLightTextureToRenderingColorSpace(&texture);
+
+    const float expected = std::pow(0.5f, 2.2f);
+    if (texture.colorSpaceName != GfColorSpaceNames->LinearRec709 ||
+        texture.pixels.size() != 1 ||
+        !_IsClose(texture.pixels[0], GfVec3f(expected), 1e-4f)) {
+        std::printf(
+            "    expected G22 texel to convert to linear Rec.709 %f, got "
+            "(%f, %f, %f) in %s\n",
+            expected,
+            texture.pixels.empty() ? 0.0f : texture.pixels[0][0],
+            texture.pixels.empty() ? 0.0f : texture.pixels[0][1],
+            texture.pixels.empty() ? 0.0f : texture.pixels[0][2],
+            texture.colorSpaceName.GetText());
+        return false;
+    }
+    return true;
+}
+
+bool
 TestPhysicalAreaPowerIesFactorReadsProfile()
 {
     const std::string path = _MakeTempPath(".ies");
@@ -2041,6 +2120,10 @@ main(int /*argc*/, char** /*argv*/)
               &TestPhysicalAreaPowerUsesTransformScale);
     _Register("PhysicalAreaPowerUsesEmissionLuminance",
               &TestPhysicalAreaPowerUsesEmissionLuminance);
+    _Register("PhysicalRectTextureUsesCombinedEmissionLuminance",
+              &TestPhysicalRectTextureUsesCombinedEmissionLuminance);
+    _Register("LightTextureConvertsToRenderingColorSpace",
+              &TestLightTextureConvertsToRenderingColorSpace);
     _Register("PhysicalAreaPowerIesFactorReadsProfile",
               &TestPhysicalAreaPowerIesFactorReadsProfile);
     _Register("PhysicalAreaIlluminanceWinsOverPower",
