@@ -12,7 +12,7 @@ Tf.PreparePythonModule()
 
 import sys, argparse, os
 
-from .qt import QtWidgets, QtCore
+from .qt import QtWidgets, QtCore, ConfigureDefaultGLFormat
 from .common import Timer
 from .appController import AppController
 from .settings import ConfigManager
@@ -423,6 +423,7 @@ class Launcher(object):
             AppController.clearSettings()
 
         # Create the Qt application
+        ConfigureDefaultGLFormat()
         app = QtWidgets.QApplication(sys.argv)
 
         contextCreator = lambda usdFile: self.GetResolverContext(usdFile)
