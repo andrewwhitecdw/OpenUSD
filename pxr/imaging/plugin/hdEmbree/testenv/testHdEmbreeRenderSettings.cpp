@@ -108,7 +108,6 @@ _TestRenderDelegateSettings()
         HdEmbreeRenderSettingsTokens->randomNumberSeed,
         HdEmbreeRenderSettingsTokens->samplerSequence,
         HdRenderSettingsTokens->domeLightCameraVisibility,
-        HdEmbreeRenderSettingsTokens->enableExposureCompensation,
         HdEmbreeRenderSettingsTokens->enableAdaptiveSampling,
         HdEmbreeRenderSettingsTokens->adaptiveThreshold,
         HdEmbreeRenderSettingsTokens->minSamplesBeforeAdaptive,
@@ -433,7 +432,6 @@ _TestTyphoonRenderSettingsAPI()
         TfToken("ty:convergedSamplesPerPixel"),
         TfToken("ty:randomNumberSeed"),
         TfToken("ty:samplerSequence"),
-        TfToken("ty:enableExposureCompensation"),
         TfToken("ty:enableAdaptiveSampling"),
         TfToken("ty:adaptiveThreshold"),
         TfToken("ty:minSamplesBeforeAdaptive"),
@@ -538,11 +536,67 @@ _TestTyphoonRenderSettingsAPI()
     return true;
 }
 
+bool
+_TestPresentationExposurePreservesAccumulation()
+{
+    HdEmbreeRenderBuffer buffer(SdfPath("/ExposureBuffer"));
+    if (!buffer.Allocate(
+            GfVec3i(1, 1, 1), HdFormatFloat32Vec4,
+            /*multiSampled=*/true)) {
+        std::printf("failed to allocate exposure test buffer\n");
+        return false;
+    }
+
+    // Match the renderer lifecycle: it keeps the buffer mapped while writing
+    // samples, while presentation maps it independently for readback.
+    buffer.Map();
+    const float firstSample[] = {0.25f, 0.5f, 1.0f, 1.0f};
+    buffer.Write(GfVec3i(0), 4, firstSample);
+    buffer.Resolve();
+
+    buffer.SetPresentationExposureScale(2.0f);
+    const float *stored = static_cast<const float*>(buffer.Map());
+    const bool firstSampleIsUnexposed =
+        stored[0] == 0.25f && stored[1] == 0.5f &&
+        stored[2] == 1.0f && stored[3] == 1.0f &&
+        buffer.GetPresentationExposureScale() == 2.0f;
+    buffer.Unmap();
+    if (!firstSampleIsUnexposed) {
+        std::printf("presentation exposure changed the stored HDR sample\n");
+        buffer.Unmap();
+        return false;
+    }
+
+    // Changing exposure must update presentation without clearing the first
+    // sample. A different second sample makes an accumulation reset visible.
+    buffer.SetPresentationExposureScale(4.0f);
+    const float secondSample[] = {0.75f, 0.5f, 0.0f, 1.0f};
+    buffer.Write(GfVec3i(0), 4, secondSample);
+    buffer.Resolve();
+    stored = static_cast<const float*>(buffer.Map());
+    const bool accumulationWasPreserved =
+        stored[0] == 0.5f && stored[1] == 0.5f &&
+        stored[2] == 0.5f && stored[3] == 1.0f &&
+        buffer.GetPresentationExposureScale() == 4.0f;
+    buffer.Unmap();
+
+    buffer.Unmap();
+
+    if (!accumulationWasPreserved) {
+        std::printf("presentation exposure changed accumulated HDR values\n");
+        return false;
+    }
+    return true;
+}
+
 }
 
 int
 main()
 {
+    if (!_TestPresentationExposurePreservesAccumulation()) {
+        return 1;
+    }
     if (!_TestRenderDelegateSettings()) {
         return 1;
     }

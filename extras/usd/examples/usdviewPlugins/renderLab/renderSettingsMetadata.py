@@ -126,10 +126,6 @@ _RENDERERS = {
                 "category": "Scene",
                 "order": 30,
             },
-            "ty:enableExposureCompensation": {
-                "category": "Scene",
-                "order": 40,
-            },
             "ty:enableAmbientOcclusion": {
                 "category": "Ambient Occlusion",
                 "order": 10,

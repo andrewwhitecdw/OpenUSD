@@ -61,10 +61,6 @@ class "TyphoonRenderSettingsAPI" (
         doc = """Sampler sequence used for domain-aware renderer sampling."""
     )
 
-    uniform bool ty:enableExposureCompensation = true (
-        doc = """Apply camera exposure compensation."""
-    )
-
     uniform bool ty:enableAdaptiveSampling = true (
         doc = """Use adaptive sampling to skip converged pixels."""
     )

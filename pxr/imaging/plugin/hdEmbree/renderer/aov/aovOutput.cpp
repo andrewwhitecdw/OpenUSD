@@ -397,11 +397,7 @@ HdEmbreeRenderer::_WriteColor(
     RTCRayHit const&, GfVec4f const& color,
     unsigned int x, unsigned int y)
 {
-    GfVec4f exposedColor = color;
-    exposedColor[0] *= self->_cameraExposureScale;
-    exposedColor[1] *= self->_cameraExposureScale;
-    exposedColor[2] *= self->_cameraExposureScale;
-    w.buffer->Write(GfVec3i(x, y, 1), 4, exposedColor.data());
+    w.buffer->Write(GfVec3i(x, y, 1), 4, color.data());
 }
 
 void

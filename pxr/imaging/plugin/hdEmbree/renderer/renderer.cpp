@@ -89,7 +89,6 @@ HdEmbreeRenderer::HdEmbreeRenderer()
     , _projMatrix(1.0f) // == identity
     , _inverseViewMatrix(1.0f) // == identity
     , _inverseProjMatrix(1.0f) // == identity
-    , _cameraExposureScale(1.0f)
     , _cameraDepthOfField()
     , _scene(nullptr)
     , _samplesToConvergence(
@@ -321,12 +320,6 @@ HdEmbreeRenderer::SetCamera(const GfMatrix4d& viewMatrix,
     _projMatrix = projMatrix;
     _inverseViewMatrix = viewMatrix.GetInverse();
     _inverseProjMatrix = projMatrix.GetInverse();
-}
-
-void
-HdEmbreeRenderer::SetCameraExposureScale(float cameraExposureScale)
-{
-    _cameraExposureScale = cameraExposureScale;
 }
 
 void

@@ -342,7 +342,6 @@ HdEmbreeRenderPass::HdEmbreeRenderPass(HdRenderIndex *index,
     , _lastTime(0.0)
     , _viewMatrix(1.0f) // == identity
     , _projMatrix(1.0f) // == identity
-    , _cameraExposureScale(1.0f)
     , _cameraDepthOfField()
     , _aovBindings()
     , _colorBuffer(SdfPath::EmptyPath())
@@ -409,19 +408,10 @@ _GetDataWindow(HdRenderPassStateSharedPtr const& renderPassState)
 }
 
 static float
-_GetCameraExposureScale(
-    HdRenderPassStateSharedPtr const& renderPassState,
-    HdRenderDelegate const *renderDelegate)
+_GetCameraExposureScale(HdRenderPassStateSharedPtr const& renderPassState)
 {
     HdCamera const * const camera = renderPassState->GetCamera();
-    const bool enableExposureCompensation =
-        renderDelegate->GetRenderSetting<bool>(
-            HdEmbreeRenderSettingsTokens->enableExposureCompensation,
-            renderPassState->GetEnableExposureCompensation());
-    if (camera && enableExposureCompensation) {
-        return camera->GetLinearExposureScale();
-    }
-    return 1.0f;
+    return camera ? camera->GetLinearExposureScale() : 1.0f;
 }
 
 static float
@@ -882,21 +872,16 @@ HdEmbreeRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState,
     // Determine whether we need to update the renderer camera.
     const GfMatrix4d view = renderPassState->GetWorldToViewMatrix();
     const GfMatrix4d proj = renderPassState->GetProjectionMatrix();
-    const float cameraExposureScale =
-        _GetCameraExposureScale(renderPassState, renderDelegate);
     const HdEmbreeCameraDepthOfField cameraDepthOfField =
         _GetCameraDepthOfField(renderPassState);
     if (_viewMatrix != view || _projMatrix != proj ||
-        _cameraExposureScale != cameraExposureScale ||
         _cameraDepthOfField != cameraDepthOfField) {
         _viewMatrix = view;
         _projMatrix = proj;
-        _cameraExposureScale = cameraExposureScale;
         _cameraDepthOfField = cameraDepthOfField;
 
         _renderThread->StopRender();
         _renderer->SetCamera(_viewMatrix, _projMatrix);
-        _renderer->SetCameraExposureScale(_cameraExposureScale);
         _renderer->SetCameraDepthOfField(_cameraDepthOfField);
         _renderer->ResetAccumulation();
         needStartRender = true;
@@ -924,7 +909,7 @@ HdEmbreeRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState,
 
             _colorBuffer.Allocate(
                 dimensions,
-                HdFormatUNorm8Vec4,
+                HdFormatFloat32Vec4,
                 /*multiSampled=*/true);
             
             _depthBuffer.Allocate(
@@ -971,6 +956,14 @@ HdEmbreeRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState,
     }
 
     TF_VERIFY(!_aovBindings.empty(), "No aov bindings to render into");
+
+    HdRenderBuffer *colorBuffer =
+        _GetColorRenderBuffer(_aovBindings, &_colorBuffer);
+    if (HdEmbreeRenderBuffer *embreeColorBuffer =
+            dynamic_cast<HdEmbreeRenderBuffer*>(colorBuffer)) {
+        embreeColorBuffer->SetPresentationExposureScale(
+            _GetCameraExposureScale(renderPassState));
+    }
 
     // Only start a new render if something in the scene has changed.
     if (needStartRender) {

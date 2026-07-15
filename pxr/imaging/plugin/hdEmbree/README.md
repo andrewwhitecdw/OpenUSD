@@ -22,7 +22,6 @@ built-in default < environment variable < USD `RenderSettings` prim < Hydra rend
 | Random Number Seed | `ty:randomNumberSeed` | `int` | `-1` | `HDEMBREE_RANDOM_NUMBER_SEED` |
 | Sampler Sequence | `ty:samplerSequence` | `token` | `openqmc_sobolbn` | `HDEMBREE_SAMPLER_SEQUENCE` |
 | Dome Light Camera Visibility | `ty:domeLightCameraVisibility` | `bool` | `true` | `HDEMBREE_DOME_LIGHT_CAMERA_VISIBILITY` |
-| Enable Exposure Compensation | `ty:enableExposureCompensation` | `bool` | `true` | - |
 | Enable Adaptive Sampling | `ty:enableAdaptiveSampling` | `bool` | `true` | `HDEMBREE_ENABLE_ADAPTIVE_SAMPLING` |
 | Adaptive Threshold | `ty:adaptiveThreshold` | `float` | `0.01` | `HDEMBREE_ADAPTIVE_THRESHOLD` |
 | Min Samples Before Adaptive | `ty:minSamplesBeforeAdaptive` | `int` | `64` | `HDEMBREE_MIN_SAMPLES_BEFORE_ADAPTIVE` |
